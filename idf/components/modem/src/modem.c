@@ -54,18 +54,61 @@ static volatile bool s_init_done;
 static char s_model[MODEM_MODEL_MAX];
 static char s_version[MODEM_VERSION_MAX];
 
-/* ---- URC：来电（挂断后推送） ----
- * 来电期间模组会反复上报 RING / +CLIP / +CLCC。这里只记录这通来电和它的号码，
- * 等通话结束再回调一次：
- *  - 明确的结束信号：NO CARRIER / BUSY / VOICE CALL: END，或 +CLCC 状态不再是振铃；
- *  - 兜底：CALL_QUIET_MS 内没有任何新的振铃上报，也视为对方已挂断（不同模组的挂断提示不一样）。 */
-#define CALL_QUIET_MS 12000 /* 超过这么久没有新的振铃上报，视为对方已挂断 */
+/* ---- 来电（挂断后推送）：状态一律以 +CLCC 为准 ----
+ * +CLCC: <idx>,<dir>,<stat>,<mode>,<mpty>,"<number>",<type>,...  dir=1 为来电，
+ * stat=4 振铃、5 呼叫等待；通话列表里不再有来电，就是对方已挂断。
+ *
+ * 来电的开始与结束都只看 +CLCC，不再用「多久没收到 RING」去猜：
+ *  - 模组主动上报的 +CLCC（URC）：stat=4/5 标记来电开始并记下号码，状态变成断开则立即结束；
+ *  - RING / +CLIP / NO CARRIER / BUSY 只是「该查一下了」的线索，唤醒 callmon 任务；
+ *  - callmon 任务在来电期间每 CALL_POLL_MS 发一次 AT+CLCC 主动查询通话列表：
+ *    列表里还有来电就继续等，没有了就结束并回调一次（有些模组挂断时不主动上报任何东西）。 */
+#define CALL_POLL_MS 2000      /* 来电期间查询 AT+CLCC 的间隔 */
+#define CALL_POLL_FAIL_MAX 15  /* 连续这么多次查不到应答（约 30 秒）就放弃，避免一直卡在来电状态 */
+#define CALL_NO_CALL_MAX 3     /* 有线索但连续这么多次列表里都没有来电，当作误报 */
 
 static modem_call_cb_t s_call_cb;
-static SemaphoreHandle_t s_call_mu; /* 保护 s_call_active / s_call_number（AT 读取任务与定时器任务都会访问） */
-static esp_timer_handle_t s_call_timer;
+static SemaphoreHandle_t s_call_mu; /* 保护 s_call_active / s_call_number（AT 读取任务与 callmon 任务都会访问） */
+static TaskHandle_t s_call_task;
 static bool s_call_active;
 static char s_call_number[32];
+
+static bool call_is_active(void)
+{
+    bool active = false;
+    if (s_call_mu) {
+        xSemaphoreTake(s_call_mu, portMAX_DELAY);
+        active = s_call_active;
+        xSemaphoreGive(s_call_mu);
+    }
+    return active;
+}
+
+/** 叫醒 callmon 任务去查一次 AT+CLCC。 */
+static void call_wake(void)
+{
+    if (s_call_task) {
+        xTaskNotifyGive(s_call_task);
+    }
+}
+
+/** 标记来电进行中，记下号码（如果有）。 */
+static void call_mark(const char *number)
+{
+    if (!s_call_mu) {
+        return;
+    }
+    xSemaphoreTake(s_call_mu, portMAX_DELAY);
+    bool is_new = !s_call_active;
+    s_call_active = true;
+    if (number && number[0]) {
+        snprintf(s_call_number, sizeof(s_call_number), "%s", number);
+    }
+    xSemaphoreGive(s_call_mu);
+    if (is_new) {
+        log_line("来电响铃中，挂断后推送号码");
+    }
+}
 
 /** 结束当前来电并回调（没有进行中的来电则什么都不做）。 */
 static void call_finish(const char *why)
@@ -84,58 +127,13 @@ static void call_finish(const char *why)
         return;
     }
 
-    (void)esp_timer_stop(s_call_timer); /* 在定时器回调里调用会返回 INVALID_STATE，忽略即可 */
     log_line("来电结束（%s）: %s", why, number[0] ? number : "（号码未显示）");
     if (s_call_cb) {
         s_call_cb(number);
     }
 }
 
-static void call_quiet_timer_cb(void *arg)
-{
-    (void)arg;
-    call_finish("响铃已停止");
-}
-
-/** 收到一次振铃类上报：标记来电进行中，记下号码（如果有），并重新计时。 */
-static void call_touch(const char *number)
-{
-    if (!s_call_mu || !s_call_timer) {
-        return;
-    }
-    xSemaphoreTake(s_call_mu, portMAX_DELAY);
-    bool is_new = !s_call_active;
-    s_call_active = true;
-    if (number && number[0]) {
-        snprintf(s_call_number, sizeof(s_call_number), "%s", number);
-    }
-    xSemaphoreGive(s_call_mu);
-    if (is_new) {
-        log_line("来电响铃中，挂断后推送号码");
-    }
-    (void)esp_timer_stop(s_call_timer);
-    (void)esp_timer_start_once(s_call_timer, (uint64_t)CALL_QUIET_MS * 1000ULL);
-}
-
-void modem_set_call_handler(modem_call_cb_t cb)
-{
-    if (!s_call_mu) {
-        s_call_mu = xSemaphoreCreateMutex();
-    }
-    if (!s_call_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = call_quiet_timer_cb,
-            .name = "call_quiet",
-        };
-        if (esp_timer_create(&args, &s_call_timer) != ESP_OK) {
-            s_call_timer = NULL;
-            log_line("创建来电计时器失败，来电提醒不可用");
-        }
-    }
-    s_call_cb = cb;
-}
-
-/** 取行内第一个双引号里的内容作为来电号码（+CLIP 与 +CLCC 都是这个格式，可能为空串）。 */
+/** 取行内第一个双引号里的内容作为来电号码（可能为空串）。 */
 static void extract_quoted(const char *line, char *out, size_t cap)
 {
     out[0] = '\0';
@@ -155,32 +153,108 @@ static void extract_quoted(const char *line, char *out, size_t cap)
     out[n] = '\0';
 }
 
-/** +CLIP: "<number>",<type>,...（AT+CLIP=1 后每次振铃上报） */
-static void handle_clip(const char *line)
-{
-    char number[sizeof(s_call_number)];
-    extract_quoted(line, number, sizeof(number));
-    call_touch(number);
-}
-
-/**
- * +CLCC: <idx>,<dir>,<stat>,<mode>,<mpty>,"<number>",<type>,...
- * 部分模组（实测 ML307）用它主动上报通话状态，不发 +CLIP。
- * dir=1 为来电；stat=4 振铃、5 呼叫等待是来电进行中，其余状态（挂断等）视为通话结束。
- */
+/** 模组主动上报的 +CLCC（URC）。 */
 static void handle_clcc(const char *line)
 {
     int idx = 0, dir = -1, stat = -1;
     if (sscanf(line, "+CLCC: %d,%d,%d", &idx, &dir, &stat) != 3 || dir != 1) {
         return;
     }
-    if (stat == 4 || stat == 5) {
+    if (stat == 4 || stat == 5) { /* 振铃 / 呼叫等待：来电开始 */
         char number[sizeof(s_call_number)];
         extract_quoted(line, number, sizeof(number));
-        call_touch(number);
-    } else {
+        call_mark(number);
+        call_wake();
+    } else if (stat < 0 || stat > 5) { /* 标准状态是 0..5，其它（如 6=断开）视为已结束 */
         call_finish("通话状态变化");
     }
+}
+
+/**
+ * 在 AT+CLCC 的应答里找来电（dir=1 且 stat 为 0..5）。
+ * @return 是否存在来电；number 为第一条来电的号码（可能为空）
+ */
+static bool clcc_find_incoming(const char *resp, char *number, size_t cap)
+{
+    number[0] = '\0';
+    bool found = false;
+    const char *p = resp;
+    while ((p = strstr(p, "+CLCC:")) != NULL) {
+        char line[160];
+        const char *eol = strchr(p, '\n');
+        size_t n = eol ? (size_t)(eol - p) : strlen(p);
+        if (n >= sizeof(line)) {
+            n = sizeof(line) - 1;
+        }
+        memcpy(line, p, n);
+        line[n] = '\0';
+        p += 6; /* 越过本条的 "+CLCC:"，继续找下一条 */
+
+        int idx = 0, dir = -1, stat = -1;
+        if (sscanf(line, "+CLCC: %d,%d,%d", &idx, &dir, &stat) != 3 || dir != 1 || stat < 0 ||
+            stat > 5) {
+            continue;
+        }
+        found = true;
+        if (!number[0]) {
+            extract_quoted(line, number, cap);
+        }
+    }
+    return found;
+}
+
+/** 被叫醒后盯着这通来电：反复查 AT+CLCC，直到列表里没有来电（挂断）或放弃。 */
+static void call_monitor_run(void)
+{
+    int fails = 0, misses = 0;
+    for (;;) {
+        char resp[256], number[sizeof(s_call_number)];
+        at_result_t r = at_command("AT+CLCC", resp, sizeof(resp), 1500);
+        if (r == AT_RESULT_OK) {
+            fails = 0;
+            if (clcc_find_incoming(resp, number, sizeof(number))) {
+                misses = 0;
+                call_mark(number);
+            } else if (call_is_active()) {
+                call_finish("来电已结束");
+                return;
+            } else if (++misses >= CALL_NO_CALL_MAX) {
+                return; /* 线索（RING 等）没有对应的来电，放弃 */
+            }
+        } else if (++fails >= CALL_POLL_FAIL_MAX) {
+            call_finish("查询通话列表无应答");
+            return;
+        }
+        /* 到点再查；期间被 call_wake() 叫醒（如收到 NO CARRIER）就立刻查 */
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CALL_POLL_MS));
+        if (!call_is_active() && misses == 0 && fails == 0) {
+            return; /* 已被主动上报的 +CLCC 结束，不必再查 */
+        }
+    }
+}
+
+static void call_monitor_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY); /* 等线索 */
+        call_monitor_run();
+        (void)ulTaskNotifyTake(pdTRUE, 0); /* 清掉查询期间积压的线索，避免空转一轮 */
+    }
+}
+
+void modem_set_call_handler(modem_call_cb_t cb)
+{
+    if (!s_call_mu) {
+        s_call_mu = xSemaphoreCreateMutex();
+    }
+    if (!s_call_task) {
+        if (xTaskCreate(call_monitor_task, "callmon", 4096, NULL, 3, &s_call_task) != pdPASS) {
+            s_call_task = NULL;
+            log_line("创建来电监视任务失败，来电提醒不可用");
+        }
+    }
+    s_call_cb = cb;
 }
 
 /* ---- URC：短信上报 ---- */
@@ -250,7 +324,7 @@ static void handle_urc(const char *line)
     }
     if (util_starts_with(line, "+CLIP:")) {
         log_line("模组> %s", line);
-        handle_clip(line);
+        call_wake(); /* 只是线索：去查 AT+CLCC 确认，状态不以 +CLIP 为准 */
         return;
     }
     if (util_starts_with(line, "+CLCC:")) {
@@ -304,12 +378,10 @@ static void handle_urc(const char *line)
         return;
     }
 
-    /* 来电：振铃（每次 RING 都重新计时）与挂断 */
-    if (util_starts_with(line, "RING")) {
-        call_touch(NULL);
-    } else if (util_starts_with(line, "NO CARRIER") || util_starts_with(line, "BUSY") ||
-               util_starts_with(line, "VOICE CALL: END")) {
-        call_finish("挂断");
+    /* 来电线索：RING / 挂断提示本身不决定状态，只叫醒来电监视任务去查 AT+CLCC */
+    if (util_starts_with(line, "RING") || util_starts_with(line, "NO CARRIER") ||
+        util_starts_with(line, "BUSY") || util_starts_with(line, "VOICE CALL: END")) {
+        call_wake();
     }
 
     /* 只记录真正的主动上报，避免 AT 应答行被当成 URC 刷屏 */
@@ -410,10 +482,53 @@ static bool wait_registered(void)
     return false;
 }
 
-/**
- * @param power_cycle true=硬复位（EN 断电）；false=仅软复位后的重新配置，
- *                    用于 AT+CFUN=1,1 之后的重新初始化。
- */
+/* 应用数据 APN 与可选认证：APN 留空表示由模组按 SIM 自动选择（推荐）。
+ * 境外卡 / 物联网卡自动 APN 不对时，用户可以在网页上手动填写。
+ * 模组的 +CGAUTH 只支持 PAP / CHAP，这里统一用 PAP（绝大多数运营商是 PAP）；
+ * 用户名/密码上限 16 字符，见 AT+CGAUTH=? 的 (0-16)。 */
+static void apply_apn(void)
+{
+    char apn[sizeof(((app_config_t *)0)->apn)];
+    char user[sizeof(((app_config_t *)0)->apn_user)];
+    char pass[sizeof(((app_config_t *)0)->apn_pass)];
+    app_config_t *cfg = config_lock();
+    snprintf(apn, sizeof(apn), "%s", cfg->apn);
+    snprintf(user, sizeof(user), "%s", cfg->apn_user);
+    snprintf(pass, sizeof(pass), "%s", cfg->apn_pass);
+    config_unlock();
+    util_trim(apn);
+    util_trim(user);
+    util_trim(pass);
+    if (strchr(apn, '\"') || strchr(user, '\"') || strchr(pass, '\"') ||
+        strchr(user, '\\') || strchr(pass, '\\')) {
+        log_line("APN 配置含有非法字符，忽略该配置");
+        return;
+    }
+
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "AT+CGDCONT=1,\"IP\",\"%s\"", apn);
+    if (!at_command_ok(cmd, 20000)) {
+        log_line("设置 APN 失败，继续使用模组当前配置");
+        return;
+    }
+    if (apn[0] == '\0') {
+        log_line("APN 使用自动选择（模组按 SIM 决定）");
+        at_command_ok("AT+CGAUTH=1,0", 5000); /* 清掉之前可能残留的认证 */
+        return;
+    }
+    if (user[0] != '\0' || pass[0] != '\0') {
+        snprintf(cmd, sizeof(cmd), "AT+CGAUTH=1,1,\"%s\",\"%s\"", user, pass);
+        if (at_command_ok(cmd, 10000)) {
+            log_line("APN 已设置为 %s（PAP 认证，用户名 %s）", apn, user);
+        } else {
+            log_line("APN 已设置为 %s，但认证信息下发失败", apn);
+        }
+    } else {
+        at_command_ok("AT+CGAUTH=1,0", 5000);
+        log_line("APN 已设置为 %s（无需认证）", apn);
+    }
+}
+
 /** 按配置应用选网：自动 AT+COPS=0；手动 AT+COPS=1,2,"PLMN",<AcT>。 */
 static void apply_operator_selection(void)
 {
@@ -573,6 +688,10 @@ void modem_sms_config_check(void)
     apply_sms_config();
 }
 
+/**
+ * @param power_cycle true=硬复位（EN 断电）；false=仅软复位后的重新配置，
+ *                    用于 AT+CFUN=1,1 之后的重新初始化。
+ */
 static void do_init(bool power_cycle)
 {
     s_ready = false;
@@ -633,6 +752,9 @@ static void do_init(bool power_cycle)
     at_command_ok("AT+CREG=2", 2000);
     at_command_ok("AT+CEREG=2", 2000);
     log_line("注册状态上报已开启（CREG=2 / CEREG=2）");
+
+    /* 先设 APN 再选网：选网命令可能阻塞到注册完成，APN 提前下发更稳妥 */
+    apply_apn();
 
     /* 应用持久化的选网配置（默认自动选择） */
     apply_operator_selection();

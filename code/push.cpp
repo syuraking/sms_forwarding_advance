@@ -144,6 +144,7 @@ static bool isBodySuccess(const PushChannel& channel, const String& resp) {
     case PUSH_TYPE_PUSHPLUS:   return resp.indexOf("\"code\":200") >= 0;
     case PUSH_TYPE_SERVERCHAN: return resp.indexOf("\"code\":0") >= 0;
     case PUSH_TYPE_TELEGRAM:   return resp.indexOf("\"ok\":true") >= 0;
+    case PUSH_TYPE_WXPUSHER:   return resp.indexOf("\"code\":1000") >= 0;
     default:                   return true; // 其余平台以 HTTP 状态码为准
   }
 }
@@ -195,6 +196,38 @@ static bool executeChannelRequest(const PushChannel& channel, const String& url,
 
   logCaptureLn(String("[" + channelName + "] 多次重试后仍失败"));
   return false;
+}
+
+// WxPusher 接收方：key2 里用英文逗号/分号/空格分隔，
+//  - 以 "UID_" 开头的条目 → uids（个人推送）
+//  - 纯数字条目           → topicIds（主题订阅推送）
+// 其余条目忽略，返回形如 ,"uids":["UID_x"],"topicIds":[123]
+static String wxpusherTargets(const String& key2) {
+  String uids = "";
+  String topics = "";
+  String tok = "";
+  for (unsigned int i = 0; i <= key2.length(); i++) {
+    char c = (i < key2.length()) ? key2.charAt(i) : ',';
+    if (c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (tok.length() > 0) {
+        bool allDigits = true;
+        for (unsigned int j = 0; j < tok.length(); j++) {
+          if (tok.charAt(j) < '0' || tok.charAt(j) > '9') { allDigits = false; break; }
+        }
+        if (tok.startsWith("UID_")) {
+          if (uids.length() > 0) uids += ",";
+          uids += "\"" + jsonEscape(tok) + "\"";
+        } else if (allDigits) {
+          if (topics.length() > 0) topics += ",";
+          topics += tok;
+        }
+        tok = "";
+      }
+    } else {
+      tok += c;
+    }
+  }
+  return ",\"uids\":[" + uids + "],\"topicIds\":[" + topics + "]";
 }
 
 // 发送单个推送通道（统一构建请求参数，由 executeChannelRequest 执行并自动重试）
@@ -398,6 +431,25 @@ void sendToChannel(const PushChannel& channel, const char* sender, const char* m
       reqBody += "}";
 
       logCaptureLn(String("Telegram: " + reqBody));
+      break;
+    }
+
+    case PUSH_TYPE_WXPUSHER: {
+      // WxPusher 推送（key1: appToken, key2: UID_xxx 或主题ID，多个用逗号分隔）
+      reqUrl = channel.url.length() > 0 ? channel.url : "https://wxpusher.zjiecode.com/api/send/message";
+      // contentType=1 纯文本；content 里的换行必须是转义后的 \n，才是合法 JSON
+      String wxContent = "📱短信通知\\n发送者: " + senderEscaped + "\\n内容: " + messageEscaped + "\\n时间: " + timestampEscaped;
+      reqBody = "{";
+      reqBody += "\"appToken\":\"" + jsonEscape(channel.key1) + "\",";
+      reqBody += "\"content\":\"" + wxContent + "\",";
+      reqBody += "\"contentType\":1";
+      // summary 限 20 字，发送者超长（按字节保守判断）就省略，由服务端截取 content
+      if (String(sender).length() > 0 && String(sender).length() <= 20) {
+        reqBody += ",\"summary\":\"" + senderEscaped + "\"";
+      }
+      reqBody += wxpusherTargets(channel.key2);
+      reqBody += "}";
+      logCaptureLn(String("WxPusher: " + reqBody));
       break;
     }
 

@@ -297,7 +297,7 @@ const char* htmlPage = R"rawliteral(
     <!-- ===== Push Channels ===== -->
     <div class="panel" id="panel-push">
       <h1 class="page-title">推送通道</h1>
-      <p class="page-subtitle">最多 5 个独立推送通道，支持 POST JSON、Bark、钉钉、飞书、PushPlus、Server酱、Gotify、Telegram</p>
+      <p class="page-subtitle">最多 5 个独立推送通道，支持 POST JSON、Bark、钉钉、飞书、PushPlus、Server酱、Gotify、Telegram、WxPusher</p>
       <form action="/save" method="POST" id="mainForm3">
       <div class="card">
         <div class="card-header">🔗 通道配置</div>
@@ -493,7 +493,7 @@ const char* htmlPage = R"rawliteral(
       // 替换规则：字段为空、或当前值恰好是某平台默认地址时才更新；用户手输的自定义地址不动
       var urlInput = document.getElementById('url' + idx);
       if (urlInput) {
-        var defUrls = {4:'https://oapi.dingtalk.com/robot/send',5:'http://www.pushplus.plus/send',8:'https://open.feishu.cn/open-apis/bot/v2/hook/',10:'https://api.telegram.org'};
+        var defUrls = {4:'https://oapi.dingtalk.com/robot/send',5:'http://www.pushplus.plus/send',8:'https://open.feishu.cn/open-apis/bot/v2/hook/',10:'https://api.telegram.org',11:'https://wxpusher.zjiecode.com/api/send/message'};
         var urlPhs = {1:'http://your-server.com/api',2:'https://api.day.app/你的Key（或自建服务器地址）',3:'http://your-server.com/api',6:'留空将自动用 SendKey 拼接官方接口',7:'http://your-server.com/api',9:'https://你的Gotify服务器地址'};
         var cur = urlInput.value;
         var isDefaultVal = false;
@@ -518,6 +518,7 @@ const char* htmlPage = R"rawliteral(
       else if (type == 8) { hint.innerHTML = '飞书机器人<br>已预填官方地址，需在其末尾拼接你的 Hook Token；签名验证另填 Secret'; extra.style.display='block'; document.getElementById('key1label'+idx).innerText='Secret（签名密钥，可选）'; document.getElementById('key1'+idx).placeholder='飞书签名密钥'; }
       else if (type == 9) { hint.innerHTML = 'Gotify<br>填写服务器地址 + 应用 Token'; extra.style.display='block'; document.getElementById('key1label'+idx).innerText='Token（应用 Token）'; document.getElementById('key1'+idx).placeholder='A...'; }
       else if (type == 10) { hint.innerHTML = 'Telegram Bot<br>Chat ID（参数1）+ Bot Token（参数2）'; extra.style.display='block'; document.getElementById('key1label'+idx).innerText='Chat ID'; document.getElementById('key1'+idx).placeholder='123456789'; if(kg)kg.style.display='block'; document.getElementById('key2label'+idx).innerText='Bot Token'; document.getElementById('key2'+idx).placeholder='12345678:ABC...'; }
+      else if (type == 11) { hint.innerHTML = 'WxPusher<br>appToken（参数1）+ UID 或主题 ID（参数2，多个用逗号分隔），URL 留空使用默认'; extra.style.display='block'; document.getElementById('key1label'+idx).innerText='appToken'; document.getElementById('key1'+idx).placeholder='AT_...'; if(kg)kg.style.display='block'; document.getElementById('key2label'+idx).innerText='UID 或主题 ID'; document.getElementById('key2'+idx).placeholder='UID_xxx,UID_yyy 或 主题数字ID'; }
     }
     function toggleOperatorFields() {
       var mode = document.getElementById('operatorMode');

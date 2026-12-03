@@ -48,6 +48,14 @@ JSON 转义、URL 编码、Base64、HMAC-SHA256→Base64（钉钉/飞书签名�
 注意：
 - 开始新事务时**不重置**行缓冲，避免丢弃只收到一半的 URC；
 - 事务期间的非应答行入 8 条深的 URC 队列，由 `at_reader` 统一解析（单一消费者模型）；
+- **空闲期也在读串口**：`read_line()` 的超时传 0 等于一次都不读（`while (now_ms() < deadline)`
+  在 `deadline == now` 时恒不成立），所以 `pump_available()` 和 `at_reader` 都传 20ms。
+  否则 `+CMT` 只能堆在 2 KB 的 UART 驱动缓冲里，等下一条命令事务开始才被捞出来
+  （延迟取决于守护轮询，积压多了会溢出丢短信）；
+- **OK 后继续收尾随行**：ML307A 会先回 `OK`、隔几百毫秒才吐数据行，早返回会让数据行错位到
+  下一条命令的应答里。`at_command()` 在拿到 OK 后对「可能要数据行」的命令（调用方给了 resp，
+  或命令含 `?`）再等最多 400ms 静默窗口；设置类命令（`at_command_ok`）不等待，
+  否则初始化序列和每轮守护查询都会白慢 400ms；
 - **每条 AT 交互压成一行日志**：`AT> 命令 → 应答摘要 [OK/ERROR/超时]`。
   这样 Web 日志页能看到完整 AT 往来（含飞行模式、ping、HTTP），又不会因逐行应答刷爆环形缓冲。
   URC 仍由 at_reader 单独记录；日志页有「AT指令」过滤 chip 只看交互。
@@ -81,14 +89,18 @@ JSON 转义、URL 编码、Base64、HMAC-SHA256→Base64（钉钉/飞书签名�
 
 - 作业队列（初始化 / 发送短信 / 原始 AT / ping / HTTP 访问 / 软重启 / 硬重启），作业对象在堆上传递；
 - 初始化流程：EN 断电重启 → `AT` 握手 → `ATI` 识别型号 → `AT+CGACT=0,1`（ML307Y 跳过）
-  → `apply_sms_config()`（`AT+CNMI=2,2,0,0,0` + `AT+CMGF=0` + `AT+CLIP=1`）→ `AT+COPS`（按配置选网）
-  → `AT+CEREG?` 等注册 → 注册后再跑一次 `modem_sms_config_check()`；
+  → `apply_sms_config()`（`AT+CNMI=2,2,0,0,0` + `AT+CMGF=0` + `AT+CLIP=1`）→ `apply_apn()`
+  → `AT+COPS`（按配置选网）→ `AT+CEREG?` 等注册 → 注册后再跑一次 `modem_sms_config_check()`；
+- **APN**：`apply_apn()` 在选网之前下发。配置留空时 `AT+CGDCONT=1,"IP",""`（模组按 SIM 自动选择）
+  并 `AT+CGAUTH=1,0` 清掉残留认证；手填时 `AT+CGDCONT=1,"IP","<apn>"`，若同时有用户名/密码则
+  `AT+CGAUTH=1,1,"<user>","<pass>"`（PAP）。ML307Y 的 `AT+CGAUTH=?` 限制用户名/密码各 16 字符，
+  网页与 `/save` 按这个上限校验；APN 含非法字符时只记日志、不改模组现有配置；
 - 来电：`apply_sms_config()` 里同时执行 `AT+CLIP=1`（失败只记日志，不影响短信），所以模组复位后随 `+CNMI`
-  一起补发。来电期间模组会反复上报 `RING`、`+CLIP: "号码",...` 或（ML307 实测）
-  `+CLCC: <idx>,<dir>,<stat>,...,"号码"`（dir=1 且 stat=4/5 为来电），`call_touch()` 只记录「有来电 + 号码」并重新计时。
-  **挂断后才回调一次**（`modem_set_call_handler()` 注册的回调，参数为号码，号码被隐藏时为空串）：
-  明确的结束信号是 `NO CARRIER` / `BUSY` / `VOICE CALL: END` / `+CLCC` 状态不再是振铃；兜底是 12 秒内没有新的
-  振铃类上报（esp_timer 一次性定时器 `call_quiet`，每次振铃重置），因为不同模组的挂断提示不一致；
+  一起补发。**来电状态一律以 `+CLCC` 为准**（`+CLCC: <idx>,<dir>,<stat>,...,"号码"`，dir=1 为来电，stat=4/5 振铃）：
+  模组主动上报的 `+CLCC` 用来标记来电开始并记号码，状态变成断开立即结束；`RING` / `+CLIP` / `NO CARRIER` / `BUSY`
+  只是「该查一下了」的线索，唤醒 `callmon` 任务；来电期间 `callmon` 每 2 秒发一次 `AT+CLCC` 查询通话列表，
+  列表里没有来电了就是对方已挂断。**挂断后才回调一次**（`modem_set_call_handler()` 注册的回调，参数为号码，号码被隐藏时为空串）。
+  连续 15 次（约 30 秒）查不到应答则放弃，避免一直卡在来电状态；
 - **`+CNMI` 会被模组清掉，必须兜底复核**：实测 ML307Y 在 `AT+CFUN=1` 之后约 8 秒（SIM 重新
   `+CPIN: READY`）把 `+CNMI` 恢复成默认的 `0,0,0,0,0`，此后一条 `+CMT` 都不上报，日志毫无动静。
   `modem_sms_config_check()` 用 `AT+CNMI?` 读回校验（要求 mode=2、mt=2），不对就重新下发；
@@ -138,9 +150,19 @@ EN 引脚（GPIO5，低电平断电）与板载 LED（GPIO8，低电平点亮）
   实现见 `net/wifi_portal.c`；
 - `wifi_get_info()`：SSID/IP/网关/掩码/DNS/MAC/BSSID/信道/RSSI；
 - `wifi_reconnect()`：供 Web “重启 WiFi” 使用；
+- **静态 IP**：配置存在 `sms_config`（`netStatic` / `netIp` / `netGw` / `netMask` / `netDns`）。
+  `wifi_apply_net_config()` 在 `esp_wifi_start()` 之前先 `esp_netif_dhcpc_stop()` 再 `esp_netif_set_ip_info()`；
+  DHCP 停用后没有自动 DNS，`netDns` 留空时用网关。校验（`wifi_net_config_check()`）要求掩码连续、
+  IP 与网关同网段、不是网络/广播地址，任一不满足只记日志并回退 DHCP，不会把设备锁死；
+  网页 `/save` 与配网页共用这套校验。`wifi_reconnect()` 也会重新应用，所以改完点「重连 WiFi」即可生效；
+  首次配网页默认 DHCP，选中「固定 IP」才展开地址输入框（回填当前配置，方便填错时改回来）。
 - `wifi_kick()`：非阻塞踢一次重连，供心跳使用；
 - `time_sync_start()`：SNTP（ntp.ntsc.ac.cn / ntp.aliyun.com / pool.ntp.org）；
   同时设置时区 `CST-8`（否则日志/通知里的时间会是 UTC，差 8 小时）；
+  `sdkconfig.defaults` 里把 `CONFIG_LWIP_SNTP_MAX_SERVERS` 设为 3 —— lwIP 默认只存 1 个
+  服务器，后两个源会被静默丢弃，主源不可达时不会切换；
+- `time_sync_wait(ms)`：轮询等待同步完成（200ms 一次），返回是否已就绪。只给「启动通知」这类
+  必须先有准确时间的场景用，别在任务循环里等；
 - `heartbeat_start(cb, current_ip)`：周期自检（本机 Web + 外网），失败时重连/重启，并通过回调
   通知「IP 变化」「网络恢复」；配置项 `CONFIG_HEARTBEAT_HOST/PORT/INTERVAL_S`。
 **mDNS（`net/mdns.h`）**
@@ -158,6 +180,10 @@ EN 引脚（GPIO5，低电平断电）与板载 LED（GPIO8，低电平点亮）
 - `notify_sms()`：一条短信 → 邮件 + 所有有效推送通道（文案"📱短信通知"）；
 - `notify_call()`：来电提醒（挂断后）→ 邮件 + 所有有效推送通道（文案"🔔 来电提醒 / 来电号码: …（对方已挂断）"，内部走 `notify_system()`）；
 - `notify_system()`：系统事件 → 邮件 + 所有有效推送通道（文案"🔔 标题"）；
+- `notify_system_ex(title, body, filter)`：同上，但按「通道是否依赖系统时间」筛选
+  （`push_time_filter_t`）。启动通知用它拆两条：`PUSH_FILTER_INDEPENDENT`（邮件 + 普通推送）
+  立刻发，`PUSH_FILTER_TIME_DEPENDENT`（钉钉/飞书加签）等 NTP 同步后补发，后者不带邮件；
+  `push_channel_needs_time()` 即判断通道是否配了加签密钥；
 - 邮件是否发送由 `config_mail_active()` 判定：邮件开关 `mail_enabled` 打开 **且** SMTP 四项齐全；
   关闭开关后短信照常转发到推送通道，只是不再发邮件；
   用于启动、IP 变化、网络恢复、配置更新；
@@ -250,10 +276,21 @@ POST JSON 多一个 `self_phone` 字段，GET 多一个 `self_phone` 查询参�
   先读列表拒删「使用中」的配置，没有 `BF34`（EuiccMemoryReset，会清空整张卡）；
 - 组件内一把互斥锁，列表/切卡整段串行；临时缓冲全部走 heap（峰值约 11 KB），不占 httpd 栈；
 - 切卡成功后由 web 层起 3 KB 任务，延迟 2 秒软重启模组（`AT+CFUN=1,1`）重新注册；
-- 透传接口 `esim_channel_open/close/transmit` 供 `/esim/apdu` 使用，单条 APDU ≤255 字节。
+- 透传接口 `esim_channel_open/close/transmit` 供 `/esim/apdu` 使用，单条 APDU ≤255 字节；
+- 飞行模式（`CFUN=4`）会把 UICC 一起断电，这时 `AT+CCHO` 只回错误码；打不开逻辑通道时
+  会先查 `AT+CFUN?`，直接提示「请先关闭飞行模式」，避免被误判成没插卡；
+- 十六进制/BCD/ICCID 与极简 DER 这些纯函数放在 `esim_codec.c`（不碰 AT、不持有状态），
+  `esim.c` 只留 AT 通道与 ES10b/ES10c 业务流程。
 
 ## web
 
+- 源码按资源拆分，新增接口放对应文件、处理函数统一在 `web_internal.h` 声明：
+  - `web_server.c`：路由注册、Basic 认证、表单解析、/save /config /status /log；
+  - `web_json.c`：统一 JSON 响应（`web_json_ok/fail`）与表格行；`web_at.c`：AT 应答取行/取字段；
+  - `web_sms_api.c`：发短信、PDU 解码诊断；`web_query_api.c`：ATI/信号/SIM/驻网/WiFi 查询、原始 AT；
+  - `web_modem_api.c`：保号 Ping/HTTP、飞行模式、模组重启、网络自检；
+  - `web_sys_api.c`：重连 WiFi/重启、推送与邮件测试、定时任务；
+  - `web_ota_api.c`：升级状态与上传；`web_esim_api.c`：eSIM 启停/删除/APDU 透传；
 - `web_server_start()`：80 端口，Basic 认证，5 个 socket，LRU 清理，`max_uri_handlers = 40`（当前注册 34 条）；
 - 首页：读取 `EMBED_TXTFILES` 内嵌的 `web/index.html`，替换 17 个 `%KEY%` 占位符，
   推送通道表单片段动态生成，按 2KB 分块发送；

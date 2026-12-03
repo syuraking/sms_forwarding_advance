@@ -123,6 +123,12 @@ void modemInit() {
     blink_short();
   }
   logCaptureLn(String("PDU模式设置完成"));
+  // 来电显示：开启后每次振铃会上报 +CLIP: "号码"。模组不支持语音时失败也不影响短信
+  if (sendATandWaitOK("AT+CLIP=1", 2000)) {
+    logCaptureLn(String("来电显示已开启(CLIP=1)"));
+  } else {
+    logCaptureLn(String("开启来电显示失败(AT+CLIP=1)，来电通知不可用"));
+  }
   int ceregRetry = 0;
   while (!waitCEREG() && ceregRetry < 30) {
     logCaptureLn(String("等待网络注册..."));

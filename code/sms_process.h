@@ -15,5 +15,6 @@ bool isAdmin(const char* sender);
 void processAdminCommand(const char* sender, const char* text);
 void processSmsContent(const char* sender, const char* text, const char* timestamp);
 void checkSerial1URC();
+void checkCallMonitor();
 
 #endif

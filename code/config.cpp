@@ -93,6 +93,8 @@ bool isPushChannelValid(const PushChannel& ch) {
       return ch.url.length() > 0 && ch.key1.length() > 0;  // 需要URL和Token
     case PUSH_TYPE_TELEGRAM:
       return ch.key1.length() > 0 && ch.key2.length() > 0; // 需要Chat ID和Token
+    case PUSH_TYPE_WXPUSHER:
+      return ch.key1.length() > 0 && ch.key2.length() > 0; // 需要appToken和UID/主题ID
     default:
       return false;
   }

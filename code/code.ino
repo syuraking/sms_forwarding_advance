@@ -114,6 +114,7 @@ void loop() {
     }
   }
   checkConcatTimeout();
+  checkCallMonitor();
   if (Serial.available()) Serial1.write(Serial.read());
   checkSerial1URC();
 }

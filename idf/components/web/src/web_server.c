@@ -346,10 +346,20 @@ static uint32_t hash_section(const app_config_t *c, int section)
     case 6:
         h = fnv1a(c->self_phone, sizeof(c->self_phone), h);
         break;
+    case 7:
+        h = fnv1a(&c->net_static, sizeof(c->net_static), h);
+        h = fnv1a(c->net_ip, sizeof(c->net_ip), h);
+        h = fnv1a(c->net_gw, sizeof(c->net_gw), h);
+        h = fnv1a(c->net_mask, sizeof(c->net_mask), h);
+        h = fnv1a(c->net_dns, sizeof(c->net_dns), h);
+        break;
     default:
         h = fnv1a(&c->operator_mode, sizeof(c->operator_mode), h);
         h = fnv1a(&c->operator_act, sizeof(c->operator_act), h);
         h = fnv1a(c->operator_code, sizeof(c->operator_code), h);
+        h = fnv1a(c->apn, sizeof(c->apn), h);
+        h = fnv1a(c->apn_user, sizeof(c->apn_user), h);
+        h = fnv1a(c->apn_pass, sizeof(c->apn_pass), h);
         break;
     }
     return h;
@@ -370,8 +380,8 @@ esp_err_t handler_save(httpd_req_t *req)
     char value[1024];
     app_config_t *cfg = config_lock();
 
-    uint32_t h_before[7];
-    for (int sc = 0; sc < 7; sc++) {
+    uint32_t h_before[8];
+    for (int sc = 0; sc < 8; sc++) {
         h_before[sc] = hash_section(cfg, sc);
     }
 
@@ -459,6 +469,88 @@ esp_err_t handler_save(httpd_req_t *req)
         }
     }
 
+    /* 数据 APN：留空 = 模组自动；手填只允许合法字符，避免带引号拼进 AT 指令。
+     * 用户名/密码是可选的（多数卡不需要），模组限制各 16 字符、认证类型固定 PAP。 */
+    char apn_val[CFG_MED_LEN] = {0};
+    char apn_user_val[24] = {0};
+    char apn_pass_val[24] = {0};
+    bool has_apn = web_form_get(body, "apn", apn_val, sizeof(apn_val));
+    bool has_apn_user = web_form_get(body, "apnUser", apn_user_val, sizeof(apn_user_val));
+    bool has_apn_pass = web_form_get(body, "apnPass", apn_pass_val, sizeof(apn_pass_val));
+    if (has_apn || has_apn_user || has_apn_pass) {
+        util_trim(apn_val);
+        util_trim(apn_user_val);
+        util_trim(apn_pass_val);
+        const char *a = has_apn ? apn_val : cfg->apn;
+        const char *u = has_apn_user ? apn_user_val : cfg->apn_user;
+        const char *pw = has_apn_pass ? apn_pass_val : cfg->apn_pass;
+        bool apn_ok = strlen(a) < sizeof(cfg->apn) &&
+                      strlen(u) < sizeof(cfg->apn_user) && strlen(u) <= 16 &&
+                      strlen(pw) < sizeof(cfg->apn_pass) && strlen(pw) <= 16;
+        for (size_t k = 0; apn_ok && a[k]; k++) {
+            char ch = a[k];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == '-' || ch == '_')) {
+                apn_ok = false;
+            }
+        }
+        for (size_t k = 0; apn_ok && u[k]; k++) {
+            if (u[k] < 0x20 || u[k] > 0x7e || u[k] == '"' || u[k] == '\\') {
+                apn_ok = false;
+            }
+        }
+        for (size_t k = 0; apn_ok && pw[k]; k++) {
+            if (pw[k] < 0x20 || pw[k] > 0x7e || pw[k] == '"' || pw[k] == '\\') {
+                apn_ok = false;
+            }
+        }
+        if (!apn_ok) {
+            config_unlock();
+            free(body);
+            web_send_json(req, false, "APN 只能含字母数字和 . - _（≤63 字符）；用户名/密码为 ≤16 字符的 ASCII");
+            return ESP_OK;
+        }
+        if (has_apn) {
+            snprintf(cfg->apn, sizeof(cfg->apn), "%s", apn_val);
+        }
+        if (has_apn_user) {
+            snprintf(cfg->apn_user, sizeof(cfg->apn_user), "%s", apn_user_val);
+        }
+        if (has_apn_pass) {
+            snprintf(cfg->apn_pass, sizeof(cfg->apn_pass), "%s", apn_pass_val);
+        }
+    }
+
+    /* 静态 IP：只有「固定 IP」模式才校验；字段保留，方便以后切回来。
+     * 保存后需要重启设备或点「重连 WiFi」才生效。 */
+    char net_mode[8] = {0};
+    if (web_form_get(body, "netMode", net_mode, sizeof(net_mode))) {
+        char n_ip[16] = {0}, n_gw[16] = {0}, n_mask[16] = {0}, n_dns[16] = {0};
+        bool use_static = strcmp(net_mode, "1") == 0;
+        web_form_get(body, "netIp", n_ip, sizeof(n_ip));
+        web_form_get(body, "netGw", n_gw, sizeof(n_gw));
+        web_form_get(body, "netMask", n_mask, sizeof(n_mask));
+        web_form_get(body, "netDns", n_dns, sizeof(n_dns));
+        util_trim(n_ip);
+        util_trim(n_gw);
+        util_trim(n_mask);
+        util_trim(n_dns);
+        char nerr[96] = {0};
+        if (use_static && !wifi_net_config_check(n_ip, n_gw, n_mask, n_dns, nerr, sizeof(nerr))) {
+            config_unlock();
+            free(body);
+            web_send_json(req, false, nerr);
+            return ESP_OK;
+        }
+        cfg->net_static = use_static;
+        if (use_static) {
+            snprintf(cfg->net_ip, sizeof(cfg->net_ip), "%s", n_ip);
+            snprintf(cfg->net_gw, sizeof(cfg->net_gw), "%s", n_gw);
+            snprintf(cfg->net_mask, sizeof(cfg->net_mask), "%s", n_mask);
+            snprintf(cfg->net_dns, sizeof(cfg->net_dns), "%s", n_dns);
+        }
+    }
+
     char cnt_str[8] = {0};
     if (web_form_get(body, "pushCount", cnt_str, sizeof(cnt_str))) {
         int n = atoi(cnt_str);
@@ -533,7 +625,9 @@ esp_err_t handler_save(httpd_req_t *req)
     bool ch_push = h_before[4] != hash_section(cfg, 4);
     bool ch_oper = h_before[5] != hash_section(cfg, 5);
     bool ch_self = h_before[6] != hash_section(cfg, 6);
-    bool changed = ch_creds || ch_mail || ch_admin || ch_black || ch_push || ch_oper || ch_self;
+    bool ch_net = h_before[7] != hash_section(cfg, 7);
+    bool changed = ch_creds || ch_mail || ch_admin || ch_black || ch_push || ch_oper || ch_self ||
+                   ch_net;
 
     config_save_locked();
     config_unlock();
@@ -573,6 +667,9 @@ esp_err_t handler_save(httpd_req_t *req)
     if (ch_self) {
         sbuf_append(&items, "\n· 本机号码");
     }
+    if (ch_net) {
+        sbuf_append(&items, "\n· 网络 IP 配置（重启设备后生效）");
+    }
 
     sbuf_t text;
     sbuf_init(&text);
@@ -582,6 +679,9 @@ esp_err_t handler_save(httpd_req_t *req)
     }
     if (ch_oper) {
         sbuf_append(&text, "\n\n选网配置已保存，重启设备后生效。");
+    }
+    if (ch_net) {
+        sbuf_append(&text, "\n\n网络 IP 配置已保存，重启设备或点「重连 WiFi」后生效。");
     }
     notify_system("短信转发器配置已更新", sbuf_cstr(&text));
     log_line("配置已更新：%s", sbuf_cstr(&items));
@@ -777,6 +877,14 @@ esp_err_t handler_config(httpd_req_t *req)
     sbuf_printf(&out, "\"operator_mode\":%u,\"operator_act\":%u,",
                 (unsigned)cfg->operator_mode, (unsigned)cfg->operator_act);
     append_str_field(&out, "operator_code", cfg->operator_code, true);
+    append_str_field(&out, "apn", cfg->apn, true);
+    append_str_field(&out, "apn_user", cfg->apn_user, true);
+    append_str_field(&out, "apn_pass", cfg->apn_pass, true);
+    sbuf_printf(&out, "\"net_static\":%s,", cfg->net_static ? "true" : "false");
+    append_str_field(&out, "net_ip", cfg->net_ip, true);
+    append_str_field(&out, "net_gw", cfg->net_gw, true);
+    append_str_field(&out, "net_mask", cfg->net_mask, true);
+    append_str_field(&out, "net_dns", cfg->net_dns, true);
     sbuf_append(&out, "\"channels\":[");
     for (int i = 0; i < cfg->channel_count; i++) {
         const push_channel_t *ch = &cfg->channels[i];
