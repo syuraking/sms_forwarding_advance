@@ -24,9 +24,25 @@ python tools/serial_capture.py COM3 60  # 抓日志（直接 monitor/开串口�
 - 新增推送通道：`push_type_t` → `push.c` 的 `build_request()` → `config_push_channel_valid()` → Web 表单选项。
   推送失败的重试只看「可能没送到」（status=0 / 5xx / 429）；2xx 已送达不要重试，否则一条短信推 2~3 条。
   校验响应体要在 `HTTP_EVENT_ON_DATA` 里自己攒——`esp_http_client_perform()` 会把 body 读走。
+- **启动通知不要整体等 NTP**：只有钉钉/飞书「配了加签密钥」的通道依赖系统时间（签名要用当前
+  秒/毫秒），邮件和普通推送必须先发。加签通道最多等 30 秒（`time_sync_wait()`，
+  见 `notify_system_ex()` 的 `push_time_filter_t`），超时照发并在日志里提示签名可能被拒。
+  判断通道是否依赖时间统一用 `push_channel_needs_time()`，别在调用方重复写条件。
+- **NTP 备用源**：`CONFIG_LWIP_SNTP_MAX_SERVERS` 默认是 1，`time_sync.c` 里注册的
+  ntp.aliyun.com / pool.ntp.org 会被 lwIP 静默丢掉，主源不可达就永远对不上时；
+  `sdkconfig.defaults` 已设为 3，别改回去（改它要删 `sdkconfig` 重新生成才生效）。
 - **短信 URC 依赖 +CNMI**：ML307Y 在 `AT+CFUN=1` 后约 8 秒（SIM 重新 READY）会把 `+CNMI` 清回
   `0,0,0,0,0`，此后一条 `+CMT` 都不报。`rf_cycle()` 必须等 SIM READY 再多等 3 秒才下发，
   `netmon` 每轮用 `AT+CNMI?` 兜底复核（见 `modem_sms_config_check()`）。
+- **AT 串口读行**：`read_line()` 的超时传 0 等于一次都不读（`while (now_ms() < deadline)` 恒假），
+  空闲期那两个循环必须传非零（现为 20ms），否则 `+CMT` 要等下一条命令事务开始才被捞出来。
+  `at_command()` 拿到 `OK` 后只对「会返回数据行」的命令（调用方给了 resp，或命令含 `?`）
+  再等 400ms 静默窗口——ML307A 先回 OK 再吐数据行，不这么做会错位到下一条命令；
+  设置类命令不等待，否则每条都白慢 400ms。
+- **Web 接口按资源分文件**：处理器分别在 `web_sms_api.c`（发短信/PDU 解码）、`web_query_api.c`
+  （查询/原始 AT）、`web_modem_api.c`（保号/飞行模式/重启/自检）、`web_sys_api.c`（WiFi/系统/测试/定时任务）、
+  `web_ota_api.c`、`web_esim_api.c`；共用工具在 `web_json.c` / `web_at.c`，声明统一写 `web_internal.h`。
+  新接口放进对应文件，别再把所有 handler 堆回一个文件。
 - **Web 接口字段名**：`/config` 里通道模板的 JSON 键是 `custom_body`（同结构体），
   而提交表单用的是 `pushNbody`；两者名字不同，改前端/后端时务必对上（issue #77 就是这么来的）。
 - **内存红线**：`CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` 不能低于 8192——服务器会把整条证书链
@@ -58,6 +74,11 @@ python tools/serial_capture.py COM3 60  # 抓日志（直接 monitor/开串口�
   用到编译期账号时**首次启动会写进 NVS**，否则 OTA 到不带 `CONFIG_WIFI_*` 的固件（CI 包）会断网进配网；
   没有账号或连续 3 次连不上时进配网模式（`net/wifi_portal.c`，热点 `SMS-Forwarder-XXXX`，192.168.4.1）。
   配网 httpd 与主 Web 不会同时占用 80 端口。
+- **静态 IP**：存在 `sms_config`（`netStatic` / `netIp` / `netGw` / `netMask` / `netDns`）。
+  `wifi_apply_net_config()` 在 `esp_wifi_start()` 前先 `esp_netif_dhcpc_stop()` 再 `esp_netif_set_ip_info()`；
+  DHCP 停掉后没有自动 DNS，`netDns` 留空时用网关。配置非法（掩码不连续、IP 与网关不同网段、网络/广播地址）
+  只记日志并回退 DHCP，不会把设备锁死。网页 `/save` 与首次配网页共用 `wifi_net_config_check()`；
+  改完需重启设备或点「重连 WiFi」生效（`wifi_reconnect()` 会重新应用）。
 
 ## 构建与烧录
 

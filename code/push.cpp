@@ -436,7 +436,7 @@ void sendToChannel(const PushChannel& channel, const char* sender, const char* m
 
     case PUSH_TYPE_WXPUSHER: {
       // WxPusher 推送（key1: appToken, key2: UID_xxx 或主题ID，多个用逗号分隔）
-      reqUrl = channel.url.length() > 0 ? channel.url : "https://wxpusher.zjiecode.com/api/send/message";
+      reqUrl = channel.url.length() > 0 ? channel.url : String("https://wxpusher.zjiecode.com/api/send/message");
       // contentType=1 纯文本；content 里的换行必须是转义后的 \n，才是合法 JSON
       String wxContent = "📱短信通知\\n发送者: " + senderEscaped + "\\n内容: " + messageEscaped + "\\n时间: " + timestampEscaped;
       reqBody = "{";

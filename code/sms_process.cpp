@@ -480,12 +480,11 @@ void checkCallMonitor() {
   }
 }
 
-// 处理URC和PDU
-static enum { IDLE,
-              WAIT_PDU } state = IDLE;
-
 // 处理模组输出的一行（URC / PDU）。AT+CLCC 查询期间读到的其它行也从这里走。
 static void processUrcLine(const String& line) {
+  static enum { IDLE,
+                WAIT_PDU } state = IDLE;
+
   // 打印到调试串口
   logCaptureLn(String("Debug> " + line));
 
